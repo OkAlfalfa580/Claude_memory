@@ -40,6 +40,10 @@ export interface ActiveSession {
   // CLAIM-CONFIRM FIX: Track IDs of messages currently being processed
   // These IDs will be confirmed (deleted) after successful storage
   processingMessageIds: number[];
+  // Multi-machine provenance (optional, set from request headers/body)
+  node?: string;
+  platform?: string;
+  instance?: string;
 }
 
 export interface PendingMessage {
@@ -129,6 +133,10 @@ export interface Observation {
   prompt_number: number;
   created_at: string;
   created_at_epoch: number;
+  // Multi-machine provenance (nullable — populated only in network mode)
+  node: string | null;
+  platform: string | null;
+  instance: string | null;
 }
 
 export interface Summary {
@@ -143,6 +151,10 @@ export interface Summary {
   notes: string | null;
   created_at: string;
   created_at_epoch: number;
+  // Multi-machine provenance (nullable — populated only in network mode)
+  node: string | null;
+  platform: string | null;
+  instance: string | null;
 }
 
 export interface UserPrompt {

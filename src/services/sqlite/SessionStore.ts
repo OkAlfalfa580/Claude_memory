@@ -22,6 +22,11 @@ import { computeObservationContentHash, findDuplicateObservation } from './obser
 export class SessionStore {
   public db: Database;
 
+  // Origin tracking — set by the worker when processing requests
+  _currentNode: string | null = null;
+  _currentPlatform: string | null = null;
+  _currentInstance: string | null = null;
+
   constructor(dbPath: string = DB_PATH) {
     if (dbPath !== ':memory:') {
       ensureDir(DATA_DIR);
@@ -51,6 +56,8 @@ export class SessionStore {
     this.addOnUpdateCascadeToForeignKeys();
     this.addObservationContentHashColumn();
     this.addSessionCustomTitleColumn();
+    this.addObservationProvenanceColumns();
+    this.addSummaryProvenanceColumns();
   }
 
   /**
@@ -876,6 +883,46 @@ export class SessionStore {
   }
 
   /**
+   * Add node, platform, instance columns to observations for multi-machine provenance (migration 24)
+   */
+  private addObservationProvenanceColumns(): void {
+    // Add provenance to all content tables: observations, sdk_sessions, user_prompts
+    for (const table of ['observations', 'sdk_sessions', 'user_prompts']) {
+      const tableInfo = this.db.query(`PRAGMA table_info(${table})`).all() as TableColumnInfo[];
+      const cols = new Set(tableInfo.map(c => c.name));
+      for (const col of ['node', 'platform', 'instance']) {
+        if (!cols.has(col)) {
+          this.db.run(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);
+        }
+      }
+    }
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_observations_node ON observations(node)');
+    logger.debug('DB', 'Added node/platform/instance origin tracking to observations, sdk_sessions, user_prompts');
+
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(24, new Date().toISOString());
+  }
+
+  /**
+   * Add node, platform, instance columns to session_summaries for multi-node origin tracking (migration 25)
+   */
+  private addSummaryProvenanceColumns(): void {
+    const tableInfo = this.db.query('PRAGMA table_info(session_summaries)').all() as TableColumnInfo[];
+    const hasNode = tableInfo.some(col => col.name === 'node');
+
+    if (hasNode) {
+      this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(25, new Date().toISOString());
+      return;
+    }
+
+    this.db.run('ALTER TABLE session_summaries ADD COLUMN node TEXT');
+    this.db.run('ALTER TABLE session_summaries ADD COLUMN platform TEXT');
+    this.db.run('ALTER TABLE session_summaries ADD COLUMN instance TEXT');
+    logger.debug('DB', 'Added node, platform, instance columns to session_summaries table');
+
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(25, new Date().toISOString());
+  }
+
+  /**
    * Update the memory session ID for a session
    * Called by SDKAgent when it captures the session ID from the first SDK message
    * Also used to RESET to null on stale resume failures (worker-service.ts)
@@ -1473,11 +1520,12 @@ export class SessionStore {
 
     const stmt = this.db.prepare(`
       INSERT INTO user_prompts
-      (content_session_id, prompt_number, prompt_text, created_at, created_at_epoch)
-      VALUES (?, ?, ?, ?, ?)
+      (content_session_id, prompt_number, prompt_text, created_at, created_at_epoch, node, platform, instance)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    const result = stmt.run(contentSessionId, promptNumber, promptText, now.toISOString(), nowEpoch);
+    const result = stmt.run(contentSessionId, promptNumber, promptText, now.toISOString(), nowEpoch,
+      this._currentNode ?? null, this._currentPlatform ?? null, this._currentInstance ?? null);
     return result.lastInsertRowid as number;
   }
 
@@ -1578,7 +1626,10 @@ export class SessionStore {
     },
     promptNumber?: number,
     discoveryTokens: number = 0,
-    overrideTimestampEpoch?: number
+    overrideTimestampEpoch?: number,
+    node?: string,
+    platform?: string,
+    instance?: string
   ): { id: number; createdAtEpoch: number } {
     // Use override timestamp if provided (for processing backlog messages with original timestamps)
     const timestampEpoch = overrideTimestampEpoch ?? Date.now();
@@ -1587,8 +1638,9 @@ export class SessionStore {
     const stmt = this.db.prepare(`
       INSERT INTO session_summaries
       (memory_session_id, project, request, investigated, learned, completed,
-       next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch,
+       node, platform, instance)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const result = stmt.run(
@@ -1603,7 +1655,10 @@ export class SessionStore {
       promptNumber || null,
       discoveryTokens,
       timestampIso,
-      timestampEpoch
+      timestampEpoch,
+      node ?? null,
+      platform ?? null,
+      instance ?? null
     );
 
     return {
@@ -1626,6 +1681,9 @@ export class SessionStore {
    * @param promptNumber - Optional prompt number
    * @param discoveryTokens - Discovery tokens count
    * @param overrideTimestampEpoch - Optional override timestamp
+   * @param node - Optional node name (multi-machine provenance)
+   * @param platform - Optional platform (darwin/win32/linux)
+   * @param instance - Optional instance name
    * @returns Object with observation IDs, optional summary ID, and timestamp
    */
   storeObservations(
@@ -1651,7 +1709,10 @@ export class SessionStore {
     } | null,
     promptNumber?: number,
     discoveryTokens: number = 0,
-    overrideTimestampEpoch?: number
+    overrideTimestampEpoch?: number,
+    node?: string,
+    platform?: string,
+    instance?: string
   ): { observationIds: number[]; summaryId: number | null; createdAtEpoch: number } {
     // Use override timestamp if provided
     const timestampEpoch = overrideTimestampEpoch ?? Date.now();
@@ -1665,8 +1726,9 @@ export class SessionStore {
       const obsStmt = this.db.prepare(`
         INSERT INTO observations
         (memory_session_id, project, type, title, subtitle, facts, narrative, concepts,
-         files_read, files_modified, prompt_number, discovery_tokens, content_hash, created_at, created_at_epoch)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         files_read, files_modified, prompt_number, discovery_tokens, content_hash, created_at, created_at_epoch,
+         node, platform, instance)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const observation of observations) {
@@ -1693,7 +1755,10 @@ export class SessionStore {
           discoveryTokens,
           contentHash,
           timestampIso,
-          timestampEpoch
+          timestampEpoch,
+          node ?? null,
+          platform ?? null,
+          instance ?? null
         );
         observationIds.push(Number(result.lastInsertRowid));
       }
@@ -1704,8 +1769,9 @@ export class SessionStore {
         const summaryStmt = this.db.prepare(`
           INSERT INTO session_summaries
           (memory_session_id, project, request, investigated, learned, completed,
-           next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch,
+           node, platform, instance)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const result = summaryStmt.run(
@@ -1720,7 +1786,10 @@ export class SessionStore {
           promptNumber || null,
           discoveryTokens,
           timestampIso,
-          timestampEpoch
+          timestampEpoch,
+          node ?? null,
+          platform ?? null,
+          instance ?? null
         );
         summaryId = Number(result.lastInsertRowid);
       }
@@ -1780,7 +1849,10 @@ export class SessionStore {
     _pendingStore: PendingMessageStore,
     promptNumber?: number,
     discoveryTokens: number = 0,
-    overrideTimestampEpoch?: number
+    overrideTimestampEpoch?: number,
+    node?: string,
+    platform?: string,
+    instance?: string
   ): { observationIds: number[]; summaryId?: number; createdAtEpoch: number } {
     // Use override timestamp if provided
     const timestampEpoch = overrideTimestampEpoch ?? Date.now();
@@ -1794,8 +1866,9 @@ export class SessionStore {
       const obsStmt = this.db.prepare(`
         INSERT INTO observations
         (memory_session_id, project, type, title, subtitle, facts, narrative, concepts,
-         files_read, files_modified, prompt_number, discovery_tokens, content_hash, created_at, created_at_epoch)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         files_read, files_modified, prompt_number, discovery_tokens, content_hash, created_at, created_at_epoch,
+         node, platform, instance)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const observation of observations) {
@@ -1822,7 +1895,10 @@ export class SessionStore {
           discoveryTokens,
           contentHash,
           timestampIso,
-          timestampEpoch
+          timestampEpoch,
+          node ?? null,
+          platform ?? null,
+          instance ?? null
         );
         observationIds.push(Number(result.lastInsertRowid));
       }
@@ -1833,8 +1909,9 @@ export class SessionStore {
         const summaryStmt = this.db.prepare(`
           INSERT INTO session_summaries
           (memory_session_id, project, request, investigated, learned, completed,
-           next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch,
+           node, platform, instance)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const result = summaryStmt.run(
@@ -1849,7 +1926,10 @@ export class SessionStore {
           promptNumber || null,
           discoveryTokens,
           timestampIso,
-          timestampEpoch
+          timestampEpoch,
+          node ?? null,
+          platform ?? null,
+          instance ?? null
         );
         summaryId = Number(result.lastInsertRowid);
       }

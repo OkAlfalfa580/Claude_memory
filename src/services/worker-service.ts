@@ -18,6 +18,9 @@ import { HOOK_TIMEOUTS } from '../shared/hook-constants.js';
 import { SettingsDefaultsManager } from '../shared/SettingsDefaultsManager.js';
 import { getAuthMethodDescription } from '../shared/EnvManager.js';
 import { logger } from '../utils/logger.js';
+import { getNetworkMode } from '../shared/node-identity.js';
+import { ensureServerModeReady } from './infrastructure/ServerModeSetup.js';
+export { ensureServerModeReady } from './infrastructure/ServerModeSetup.js';
 import { ChromaMcpManager } from './sync/ChromaMcpManager.js';
 import { ChromaSync } from './sync/ChromaSync.js';
 import { configureSupervisorSignalHandlers, getSupervisor, startSupervisor } from '../supervisor/index.js';
@@ -1089,6 +1092,40 @@ async function main() {
 
   switch (command) {
     case 'start': {
+      const networkMode = getNetworkMode();
+
+      // Client mode: proxy instead of full worker
+      if (networkMode === 'client') {
+        const settingsPath = path.join(SettingsDefaultsManager.get('CLAUDE_MEM_DATA_DIR'), 'settings.json');
+        const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+        const serverHost = settings.CLAUDE_MEM_SERVER_HOST;
+
+        if (!serverHost) {
+          exitWithStatus('error', 'Client mode requires CLAUDE_MEM_SERVER_HOST in settings.json');
+        }
+
+        // Use ensureWorkerStarted to spawn/check a daemon (same pattern as standalone).
+        // The daemon will enter the default '--daemon' case, detect client mode, and
+        // start ProxyServer instead of WorkerService.
+        const success = await ensureWorkerStarted(port);
+        if (success) {
+          exitWithStatus('ready');
+        } else {
+          exitWithStatus('error', 'Failed to start client proxy');
+        }
+        break;
+      }
+
+      // Server mode: auto-provision token, bind address, and launchd before starting worker
+      if (networkMode === 'server') {
+        try {
+          await ensureServerModeReady(undefined, __filename);
+        } catch (error) {
+          logger.error('SYSTEM', 'Server mode setup failed', {}, error as Error);
+          exitWithStatus('error', `Server mode setup failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
       const success = await ensureWorkerStarted(port);
       if (success) {
         exitWithStatus('ready');
@@ -1246,6 +1283,55 @@ async function main() {
         logger.error('SYSTEM', 'Uncaught exception in daemon', {}, error as Error);
         // Don't exit — keep the HTTP server running
       });
+
+      // Server mode: ensure provisioning even when first entry is via --daemon
+      // (e.g., spawned by hook/restart rather than explicit 'start' command)
+      if (getNetworkMode() === 'server') {
+        try {
+          await ensureServerModeReady(undefined, __filename);
+        } catch (error) {
+          logger.error('SYSTEM', 'Server mode setup failed in daemon path', {}, error as Error);
+          process.exit(1);
+        }
+      }
+
+      // Client mode: start ProxyServer instead of WorkerService
+      if (getNetworkMode() === 'client') {
+        const settingsPath = path.join(SettingsDefaultsManager.get('CLAUDE_MEM_DATA_DIR'), 'settings.json');
+        const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+        const serverHost = settings.CLAUDE_MEM_SERVER_HOST;
+
+        if (!serverHost) {
+          logger.error('SYSTEM', 'Client mode requires CLAUDE_MEM_SERVER_HOST in settings.json');
+          process.exit(1);
+        }
+
+        const serverPort = parseInt(settings.CLAUDE_MEM_SERVER_PORT || '37777', 10);
+        const authToken = settings.CLAUDE_MEM_AUTH_TOKEN || '';
+        const dataDir = settings.CLAUDE_MEM_DATA_DIR || SettingsDefaultsManager.get('CLAUDE_MEM_DATA_DIR');
+
+        if (!authToken) {
+          logger.warn('SYSTEM', 'Client mode: no CLAUDE_MEM_AUTH_TOKEN configured — remote requests will be rejected by the server (401)');
+        }
+
+        // Import ProxyServer dynamically (only needed in client mode)
+        const { ProxyServer } = await import('./proxy/ProxyServer.js');
+        const proxy = new ProxyServer(serverHost, serverPort, authToken, dataDir);
+
+        proxy.start(port).then(() => {
+          writePidFile({ pid: process.pid, port, startedAt: new Date().toISOString() });
+          logger.info('SYSTEM', 'Client mode: proxy started', {
+            target: `${serverHost}:${serverPort}`,
+            localPort: port
+          });
+        }).catch((error) => {
+          logger.error('SYSTEM', 'Client mode proxy failed to start', {}, error as Error);
+          process.exit(1);
+        });
+
+        // Keep process alive — proxy IS the daemon, don't fall through to WorkerService
+        return;
+      }
 
       const worker = new WorkerService();
       worker.start().catch((error) => {

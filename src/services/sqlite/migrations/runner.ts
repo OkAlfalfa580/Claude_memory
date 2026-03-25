@@ -34,6 +34,8 @@ export class MigrationRunner {
     this.addOnUpdateCascadeToForeignKeys();
     this.addObservationContentHashColumn();
     this.addSessionCustomTitleColumn();
+    this.addProvenanceColumns();
+    this.addSummaryProvenanceColumns();
   }
 
   /**
@@ -862,5 +864,60 @@ export class MigrationRunner {
     }
 
     this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(23, new Date().toISOString());
+  }
+
+  /**
+   * Add provenance columns to observations and sdk_sessions (migration 24)
+   * Tracks which machine/platform/instance created each record for multi-machine networking.
+   */
+  private addProvenanceColumns(): void {
+    const applied = this.db.prepare('SELECT version FROM schema_versions WHERE version = ?').get(24) as SchemaVersion | undefined;
+    if (applied) return;
+
+    // Check each table independently — after corruption/repair, one table may
+    // already have the columns while the other doesn't.
+    const obsColumns = new Set(
+      (this.db.query('PRAGMA table_info(observations)').all() as TableColumnInfo[]).map(c => c.name)
+    );
+    const sdkColumns = new Set(
+      (this.db.query('PRAGMA table_info(sdk_sessions)').all() as TableColumnInfo[]).map(c => c.name)
+    );
+
+    for (const col of ['node', 'platform', 'instance']) {
+      if (!obsColumns.has(col)) {
+        this.db.run(`ALTER TABLE observations ADD COLUMN ${col} TEXT`);
+      }
+      if (!sdkColumns.has(col)) {
+        this.db.run(`ALTER TABLE sdk_sessions ADD COLUMN ${col} TEXT`);
+      }
+    }
+
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_observations_node ON observations(node)');
+    logger.debug('DB', 'Added provenance columns (node, platform, instance) to observations and sdk_sessions');
+
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(24, new Date().toISOString());
+  }
+
+  /**
+   * Add provenance columns to session_summaries (migration 25)
+   * Tracks which machine/platform/instance created each summary for multi-machine networking.
+   */
+  private addSummaryProvenanceColumns(): void {
+    const applied = this.db.prepare('SELECT version FROM schema_versions WHERE version = ?').get(25) as SchemaVersion | undefined;
+    if (applied) return;
+
+    const summaryColumns = new Set(
+      (this.db.query('PRAGMA table_info(session_summaries)').all() as TableColumnInfo[]).map(c => c.name)
+    );
+
+    for (const col of ['node', 'platform', 'instance']) {
+      if (!summaryColumns.has(col)) {
+        this.db.run(`ALTER TABLE session_summaries ADD COLUMN ${col} TEXT`);
+      }
+    }
+
+    logger.debug('DB', 'Added provenance columns (node, platform, instance) to session_summaries');
+
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(25, new Date().toISOString());
   }
 }

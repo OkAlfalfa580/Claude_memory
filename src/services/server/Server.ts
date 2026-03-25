@@ -15,11 +15,15 @@ import * as fs from 'fs';
 import path from 'path';
 import { ALLOWED_OPERATIONS, ALLOWED_TOPICS } from './allowed-constants.js';
 import { logger } from '../../utils/logger.js';
-import { createMiddleware, summarizeRequestBody, requireLocalhost } from './Middleware.js';
+import { createMiddleware, createAuthMiddleware, summarizeRequestBody, requireLocalhost } from './Middleware.js';
 import { errorHandler, notFoundHandler } from './ErrorHandler.js';
 import { getSupervisor } from '../../supervisor/index.js';
 import { isPidAlive } from '../../supervisor/process-registry.js';
 import { ENV_PREFIXES, ENV_EXACT_MATCHES } from '../../supervisor/env-sanitizer.js';
+import { clientRegistry as defaultClientRegistry } from './ClientRegistry.js';
+import type { ClientRegistry } from './ClientRegistry.js';
+import { getNetworkMode, getNodeName } from '../../shared/node-identity.js';
+import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 
 // Build-time injected version constant (set by esbuild define)
 declare const __DEFAULT_PACKAGE_VERSION__: string;
@@ -63,6 +67,11 @@ export interface ServerOptions {
   workerPath: string;
   /** Callback to get current AI provider status */
   getAiStatus: () => AiStatus;
+  /**
+   * Registry for tracking connected client machines.
+   * Defaults to the process-wide singleton when not provided.
+   */
+  clientRegistry?: ClientRegistry;
 }
 
 /**
@@ -74,12 +83,21 @@ export class Server {
   private server: http.Server | null = null;
   private readonly options: ServerOptions;
   private readonly startTime: number = Date.now();
+  private readonly registry: ClientRegistry;
 
   constructor(options: ServerOptions) {
     this.options = options;
+    this.registry = options.clientRegistry ?? defaultClientRegistry;
     this.app = express();
     this.setupMiddleware();
     this.setupCoreRoutes();
+
+    // Periodically evict clients that have stopped sending requests.
+    // 60 s interval matches the proxy health-check cadence so a dead client
+    // is detected within ~2 intervals (~2 min worst case).
+    setInterval(() => {
+      this.registry.checkDisconnected(60_000);
+    }, 60_000).unref();
   }
 
   /**
@@ -153,7 +171,22 @@ export class Server {
    * Setup Express middleware
    */
   private setupMiddleware(): void {
-    const middlewares = createMiddleware(summarizeRequestBody);
+    // Auth middleware: validates Bearer token for non-localhost requests.
+    // Token is read lazily per-request so that auto-generated tokens (server mode)
+    // are picked up without restarting the server.
+    const authMiddleware = createAuthMiddleware(() => {
+      try {
+        const settingsPath = path.join(SettingsDefaultsManager.get('CLAUDE_MEM_DATA_DIR'), 'settings.json');
+        const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+        return settings.CLAUDE_MEM_AUTH_TOKEN ?? '';
+      } catch (error) {
+        logger.warn('SECURITY', 'Failed to read auth token from settings', {}, error as Error);
+        return '';
+      }
+    });
+    this.app.use(authMiddleware);
+
+    const middlewares = createMiddleware(summarizeRequestBody, this.registry);
     middlewares.forEach(mw => this.app.use(mw));
   }
 
@@ -175,6 +208,19 @@ export class Server {
         initialized: this.options.getInitializationComplete(),
         mcpReady: this.options.getMcpReady(),
         ai: this.options.getAiStatus(),
+        // Multi-machine awareness fields
+        mode: getNetworkMode(),
+        node: getNodeName(),
+        connectedClients: this.registry.getClientCount(),
+      });
+    });
+
+    // Connected clients endpoint — list machines that have recently called this server
+    this.app.get('/api/clients', (_req: Request, res: Response) => {
+      res.status(200).json({
+        clients: this.registry.getClients(),
+        mode: getNetworkMode(),
+        uptime: Date.now() - this.startTime,
       });
     });
 

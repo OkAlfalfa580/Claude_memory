@@ -122,6 +122,13 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY',
       'CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE',
       'CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED',
+      // Network Mode
+      'CLAUDE_MEM_NETWORK_MODE',
+      'CLAUDE_MEM_SERVER_HOST',
+      'CLAUDE_MEM_SERVER_PORT',
+      'CLAUDE_MEM_NODE_NAME',
+      'CLAUDE_MEM_INSTANCE_NAME',
+      'CLAUDE_MEM_AUTH_TOKEN',
     ];
 
     for (const key of settingKeys) {
@@ -326,6 +333,31 @@ export class SettingsRoutes extends BaseRouteHandler {
     if (settings.CLAUDE_MEM_CONTEXT_FULL_FIELD) {
       if (!['narrative', 'facts'].includes(settings.CLAUDE_MEM_CONTEXT_FULL_FIELD)) {
         return { valid: false, error: 'CLAUDE_MEM_CONTEXT_FULL_FIELD must be "narrative" or "facts"' };
+      }
+    }
+
+    // Validate CLAUDE_MEM_NETWORK_MODE
+    if (settings.CLAUDE_MEM_NETWORK_MODE) {
+      const validModes = ['standalone', 'server', 'client'];
+      if (!validModes.includes(settings.CLAUDE_MEM_NETWORK_MODE)) {
+        return { valid: false, error: 'CLAUDE_MEM_NETWORK_MODE must be "standalone", "server", or "client"' };
+      }
+    }
+
+    // Validate CLAUDE_MEM_SERVER_PORT
+    if (settings.CLAUDE_MEM_SERVER_PORT) {
+      const port = parseInt(settings.CLAUDE_MEM_SERVER_PORT, 10);
+      if (isNaN(port) || port < 1024 || port > 65535) {
+        return { valid: false, error: 'CLAUDE_MEM_SERVER_PORT must be between 1024 and 65535' };
+      }
+    }
+
+    // Validate CLAUDE_MEM_SERVER_HOST (IP address or hostname)
+    if (settings.CLAUDE_MEM_SERVER_HOST) {
+      const host = settings.CLAUDE_MEM_SERVER_HOST;
+      const validHostPattern = /^(localhost|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*)$/;
+      if (!validHostPattern.test(host)) {
+        return { valid: false, error: 'CLAUDE_MEM_SERVER_HOST must be a valid IP address or hostname' };
       }
     }
 

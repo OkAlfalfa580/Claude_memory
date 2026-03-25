@@ -10,19 +10,52 @@ import cors from 'cors';
 import path from 'path';
 import { getPackageRoot } from '../../../shared/paths.js';
 import { logger } from '../../../utils/logger.js';
+import type { ClientRegistry } from '../../server/ClientRegistry.js';
+export { createAuthMiddleware } from './auth-middleware.js';
+
+/**
+ * Create client-tracking middleware that records the calling machine via
+ * the x-claude-mem-node header.  A no-op when the header is absent (e.g.
+ * direct localhost requests from hooks).
+ */
+/** Safely extract a single string value from a header that may be multi-valued. */
+function headerString(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return value;
+}
+
+export function createClientTrackingMiddleware(registry: ClientRegistry): RequestHandler {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    const node = headerString(req.headers['x-claude-mem-node']);
+    if (node) {
+      const ip = req.ip || req.socket?.remoteAddress || '';
+      const mode = headerString(req.headers['x-claude-mem-mode']);
+      const instance = headerString(req.headers['x-claude-mem-instance']);
+      registry.touch(node, ip, mode, instance);
+    }
+    next();
+  };
+}
 
 /**
  * Create all middleware for the worker service
  * @param summarizeRequestBody - Function to summarize request bodies for logging
+ * @param clientRegistry - Optional ClientRegistry for tracking remote clients
  * @returns Array of middleware functions
  */
 export function createMiddleware(
-  summarizeRequestBody: (method: string, path: string, body: any) => string
+  summarizeRequestBody: (method: string, path: string, body: any) => string,
+  clientRegistry?: ClientRegistry
 ): RequestHandler[] {
   const middlewares: RequestHandler[] = [];
 
   // JSON parsing with 50mb limit
   middlewares.push(express.json({ limit: '50mb' }));
+
+  // Client tracking — record x-claude-mem-node header when present
+  if (clientRegistry) {
+    middlewares.push(createClientTrackingMiddleware(clientRegistry));
+  }
 
   // CORS - restrict to localhost origins only
   middlewares.push(cors({
@@ -38,7 +71,7 @@ export function createMiddleware(
       }
     },
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Claude-Mem-Node', 'X-Claude-Mem-Instance', 'X-Claude-Mem-Mode', 'X-Claude-Mem-Platform'],
     credentials: false
   }));
 
@@ -83,7 +116,7 @@ export function createMiddleware(
  * Used for admin endpoints that should not be exposed when binding to 0.0.0.0
  */
 export function requireLocalhost(req: Request, res: Response, next: NextFunction): void {
-  const clientIp = req.ip || req.connection.remoteAddress || '';
+  const clientIp = req.ip || req.socket?.remoteAddress || '';
   const isLocalhost =
     clientIp === '127.0.0.1' ||
     clientIp === '::1' ||

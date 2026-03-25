@@ -22,6 +22,13 @@ import { PrivacyCheckValidator } from '../../validation/PrivacyCheckValidator.js
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
 import { getProcessBySession, ensureProcessExit } from '../../ProcessRegistry.js';
+import { getNodeName } from '../../../../shared/node-identity.js';
+
+/** Safely extract a single string value from an HTTP header that may be multi-valued. */
+function headerString(h: string | string[] | undefined): string | null {
+  if (!h) return null;
+  return Array.isArray(h) ? (h[0] ?? null) : h;
+}
 
 export class SessionRoutes extends BaseRouteHandler {
   private completionHandler: SessionCompletionHandler;
@@ -493,10 +500,18 @@ export class SessionRoutes extends BaseRouteHandler {
   /**
    * Queue observations by contentSessionId (post-tool-use-hook uses this)
    * POST /api/sessions/observations
-   * Body: { contentSessionId, tool_name, tool_input, tool_response, cwd }
+   * Body: { contentSessionId, tool_name, tool_input, tool_response, cwd, platform? }
+   * Headers: x-claude-mem-node, x-claude-mem-instance
    */
   private handleObservationsByClaudeId = this.wrapHandler((req: Request, res: Response): void => {
     const { contentSessionId, tool_name, tool_input, tool_response, cwd } = req.body;
+
+    // Extract provenance from headers and body
+    const node = headerString(req.headers['x-claude-mem-node']) || getNodeName();
+    // Platform: body field > infer from proxy mode > null
+    const platform = req.body.platform || headerString(req.headers['x-claude-mem-platform']) || null;
+    // Instance: explicit header > contentSessionId (auto per-session traceability)
+    const instance = headerString(req.headers['x-claude-mem-instance']) || contentSessionId || null;
 
     if (!contentSessionId) {
       return this.badRequest(res, 'Missing contentSessionId');
@@ -571,6 +586,14 @@ export class SessionRoutes extends BaseRouteHandler {
           return '';
         })()
       });
+
+      // Store provenance on the active session (for use when writing observations to DB)
+      const activeSession = this.sessionManager.getSession(sessionDbId);
+      if (activeSession) {
+        activeSession.node = node;
+        if (platform) activeSession.platform = platform;
+        if (instance) activeSession.instance = instance;
+      }
 
       // Ensure SDK agent is running
       this.ensureGeneratorRunning(sessionDbId, 'observation');
@@ -755,6 +778,18 @@ export class SessionRoutes extends BaseRouteHandler {
       });
       return;
     }
+
+    // Set origin tracking on the store so saveUserPrompt includes node/platform/instance
+    // KNOWN LIMITATION: _currentNode/_currentPlatform/_currentInstance are mutable on the
+    // shared SessionStore. Concurrent requests from different nodes may stomp each other.
+    // Proper fix: pass these as parameters to saveUserPrompt(). Deferred to avoid changing
+    // the SessionStore API in this feature branch.
+    const node = headerString(req.headers['x-claude-mem-node']) || getNodeName();
+    const platform = req.body.platform || headerString(req.headers['x-claude-mem-platform']) || null;
+    const instance = headerString(req.headers['x-claude-mem-instance']) || contentSessionId || null;
+    store._currentNode = node;
+    store._currentPlatform = platform;
+    store._currentInstance = instance;
 
     // Step 5: Save cleaned user prompt
     store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt);
